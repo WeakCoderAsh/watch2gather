@@ -1,4 +1,4 @@
-const CACHE_NAME = 'w2g-shell-v1';
+const CACHE_NAME = 'w2g-shell-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -8,7 +8,9 @@ const SHELL_ASSETS = [
   './js/safety.js',
   './js/soundfx.js',
   './js/youtube-search.js',
-  './js/sync.js',
+  './js/hentai-search.js',
+  './js/firebase-config.js',
+  './js/firebase-sync.js',
   './js/player.js',
   './js/chat.js',
   './js/app.js'

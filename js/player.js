@@ -261,8 +261,20 @@
       const applyStart = () => {
         if (startTime > 0) { try { v.currentTime = startTime; } catch {} }
         if (autoPlay) this.safePlayVideo(v);
+        // If the video is still paused a moment later (autoplay blocked),
+        // show the tap-to-play button so one tap starts it.
+        setTimeout(() => {
+          try {
+            if (!v.paused) return;
+            if (v.readyState >= 1) this.els.unmuteOverlay.classList.remove('hidden');
+          } catch {}
+        }, 1500);
       };
-      if (isHls && global.Hls && global.Hls.isSupported()) {
+      // In the Android app, force the native player: Android plays HLS
+      // natively without MSE/CORS involved, and it is the path that has
+      // proven to work on real phones. hls.js stays for desktop browsers.
+      const isApk = typeof location !== 'undefined' && location.hostname === 'watch2gather.local';
+      if (isHls && global.Hls && global.Hls.isSupported() && !isApk) {
         const hls = new global.Hls({ maxBufferLength: 30 });
         this.hls = hls;
         hls.loadSource(url);
@@ -689,6 +701,9 @@
         try { this.ytPlayer.unMute(); } catch {}
       }
       this.els.unmuteOverlay.classList.add('hidden');
+      // The overlay also serves as tap-to-play when autoplay was blocked:
+      // a user tap is a gesture, so play() succeeds where it failed before.
+      try { this.safePlayVideo(this.els.nativeVideo); } catch {}
     }
 
     updatePlayIcon(playing) {

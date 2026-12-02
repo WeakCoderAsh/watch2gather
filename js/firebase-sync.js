@@ -15,6 +15,13 @@
  * Voice/screen-share media still uses a best-effort PeerJS peer in the
  * background (signalling works; ICE may fail on mobile networks, same as
  * before). Core sync never depends on it.
+ *
+ * REST fallback: if the realtime SDK does not connect within 8s (the
+ * Firebase websocket never opens inside some Android WebViews, while
+ * plain HTTPS works fine there), the engine switches to plain-HTTPS
+ * REST polling — same room node, same packet format, presence via PUT
+ * heartbeat, messages via POST/GET. Website clients on the SDK keep
+ * working alongside it; both read and write the same data.
  */
 (function (global) {
   'use strict';
@@ -52,6 +59,14 @@
       this.mediaPeer = null;
       this.myMediaPeerId = '';
       this.localVoiceStream = null;
+      // REST fallback (plain HTTPS polling, no websocket): used when the
+      // realtime SDK never connects — some Android WebViews never open
+      // the Firebase websocket even though plain HTTPS works fine there.
+      this.useRest = false;
+      this.restBase = '';
+      this.restTimer = null;
+      this.restWatchdog = null;
+      this.restSeenMsgKeys = new Set();
     }
 
     on(event, fn) {
@@ -135,12 +150,125 @@
       // ---- connection state ----
       this.db.ref('.info/connected').on('value', (snap) => {
         this.connected = snap.val() === true;
-        if (this.connected) announce();
+        if (this.connected) {
+          announce();
+          clearTimeout(this.restWatchdog);
+        }
         this.updateStatus();
       });
 
+      // ---- watchdog: if the realtime SDK never connects (websocket
+      // blocked in some WebViews), switch to plain-HTTPS REST polling —
+      // same room, same packets, no persistent connection needed. ----
+      clearTimeout(this.restWatchdog);
+      this.restWatchdog = setTimeout(() => {
+        if (!this.destroyed && !this.connected && !this.useRest) this.switchToRest();
+      }, 8000);
+
       // ---- media peer (best effort, never touches the status pill) ----
       this.setupMediaPeer();
+    }
+
+    // ---------- REST fallback transport (plain HTTPS, no websocket) ----------
+
+    switchToRest() {
+      if (this.useRest || this.destroyed) return;
+      this.useRest = true;
+      const cfg = global.W2G_FIREBASE_CONFIG || {};
+      this.restBase = String(cfg.databaseURL || '').replace(/\/$/, '') + '/rooms/' + this.roomCode;
+      try { if (this.presenceRef) this.presenceRef.off(); } catch (e) { /* ignore */ }
+      try { if (this.msgsRef) this.msgsRef.off(); } catch (e) { /* ignore */ }
+      try { if (this.db) this.db.ref('.info/connected').off(); } catch (e) { /* ignore */ }
+      try { if (this.db) this.db.goOffline(); } catch (e) { /* ignore */ }
+      this.connected = true;
+      this.restAnnounce();
+      this.restPoll();
+      clearInterval(this.restTimer);
+      this.restTimer = setInterval(() => this.restPoll(), 2000);
+      clearInterval(this.presenceTimer);
+      this.presenceTimer = setInterval(() => this.restAnnounce(), 15000);
+      this.updateStatus();
+    }
+
+    restAnnounce() {
+      if (!this.useRest || this.destroyed || !this.restBase) return;
+      try {
+        fetch(this.restBase + '/presence/' + encodeURIComponent(this.profile.id) + '.json', {
+          method: 'PUT',
+          body: JSON.stringify({
+            name: this.profile.name,
+            avatar: this.profile.avatar,
+            isHost: this.isHost,
+            mediaPeerId: this.myMediaPeerId || '',
+            lastSeen: { '.sv': 'timestamp' }
+          })
+        }).catch(() => {});
+      } catch (e) { /* ignore */ }
+    }
+
+    async restPoll() {
+      if (!this.useRest || this.destroyed || !this.restBase) return;
+      try {
+        const [presRes, msgsRes] = await Promise.all([
+          fetch(this.restBase + '/presence.json'),
+          fetch(this.restBase + '/msgs.json?orderBy="$key"&limitToLast=20')
+        ]);
+        const presence = presRes.ok ? await presRes.json() : null;
+        const msgs = msgsRes.ok ? await msgsRes.json() : null;
+        if (this.destroyed || !this.useRest) return;
+        this.restApplyPresence(presence || {});
+        this.restApplyMsgs(msgs || {});
+      } catch (e) { /* next poll retries */ }
+    }
+
+    restApplyPresence(presence) {
+      const now = Date.now();
+      const seen = new Set();
+      for (const id of Object.keys(presence)) {
+        if (!id || id === this.profile.id) continue;
+        const v = presence[id] || {};
+        // Expire stale heartbeats (app closed without cleanup).
+        if (v.lastSeen && now - v.lastSeen > 45000) continue;
+        seen.add(id);
+        const profile = { id, name: v.name || 'Guest', avatar: v.avatar || '🦇', isHost: Boolean(v.isHost), mediaPeerId: v.mediaPeerId || '' };
+        const isNew = !this.peersMeta.has(id);
+        this.peersMeta.set(id, profile);
+        this.dataConns.set(id, { profile });
+        if (isNew) {
+          this.emit('peersChanged', this.getPeopleList());
+          this.emit('peerConnected', id);
+        }
+      }
+      for (const id of Array.from(this.peersMeta.keys())) {
+        if (!seen.has(id)) {
+          this.peersMeta.delete(id);
+          this.dataConns.delete(id);
+          this.emit('peersChanged', this.getPeopleList());
+        }
+      }
+      this.updateStatus();
+    }
+
+    restApplyMsgs(msgs) {
+      for (const key of Object.keys(msgs)) {
+        if (this.restSeenMsgKeys.has(key)) continue;
+        this.restSeenMsgKeys.add(key);
+        const pkt = msgs[key];
+        if (!pkt || !pkt.msgId) continue;
+        if (pkt.senderId === this.profile.id) continue;
+        if (pkt.to && pkt.to !== this.profile.id) continue;
+        if (pkt.sentAt && pkt.sentAt < this.joinedAt - 5000) continue;
+        if (this.seenMsgs.has(pkt.msgId)) continue;
+        this.seenMsgs.add(pkt.msgId);
+        if (this.seenMsgs.size > 400) {
+          const first = this.seenMsgs.values().next().value;
+          this.seenMsgs.delete(first);
+        }
+        this.emit('packet', pkt);
+      }
+      if (this.restSeenMsgKeys.size > 200) {
+        this.restSeenMsgKeys = new Set(Array.from(this.restSeenMsgKeys).slice(-100));
+      }
     }
 
     onPresenceAdded(snap) {
@@ -213,7 +341,14 @@
         const first = this.seenMsgs.values().next().value;
         this.seenMsgs.delete(first);
       }
-      if (this.msgsRef) {
+      if (this.useRest && this.restBase) {
+        try {
+          fetch(this.restBase + '/msgs.json', {
+            method: 'POST',
+            body: JSON.stringify(this.sanitize(pkt))
+          }).catch(() => {});
+        } catch (e) { /* ignore */ }
+      } else if (this.msgsRef) {
         try { this.msgsRef.push(this.sanitize(pkt)); } catch (e) { /* offline: queued by SDK when back */ }
       }
       return pkt;
@@ -223,7 +358,14 @@
       const pkt = this.makePacket(type, payload);
       pkt.to = peerId;
       this.seenMsgs.add(pkt.msgId);
-      if (this.msgsRef) {
+      if (this.useRest && this.restBase) {
+        try {
+          fetch(this.restBase + '/msgs.json', {
+            method: 'POST',
+            body: JSON.stringify(this.sanitize(pkt))
+          }).catch(() => {});
+        } catch (e) { /* ignore */ }
+      } else if (this.msgsRef) {
         try { this.msgsRef.push(this.sanitize(pkt)); } catch (e) { /* ignore */ }
       }
       return pkt;
@@ -243,6 +385,12 @@
 
     reconnect() {
       if (this.destroyed) return;
+      if (this.useRest) {
+        this.restAnnounce();
+        this.restPoll();
+        this.updateStatus();
+        return;
+      }
       if (!this.db || !this.roomCode) {
         if (this.lastInit) this.init(this.lastInit);
         return;
@@ -345,6 +493,19 @@
       this.destroyed = true;
       clearInterval(this.presenceTimer);
       this.presenceTimer = null;
+      clearTimeout(this.restWatchdog);
+      this.restWatchdog = null;
+      clearInterval(this.restTimer);
+      this.restTimer = null;
+      if (this.useRest && this.restBase) {
+        try {
+          fetch(this.restBase + '/presence/' + encodeURIComponent(this.profile.id) + '.json', {
+            method: 'DELETE'
+          }).catch(() => {});
+        } catch (e) { /* ignore */ }
+      }
+      this.useRest = false;
+      this.restSeenMsgKeys = new Set();
       try {
         if (this.myPresenceRef) {
           try { this.myPresenceRef.onDisconnect().cancel(); } catch (e) { /* ignore */ }
