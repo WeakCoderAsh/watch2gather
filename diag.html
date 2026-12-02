@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>W2G diag</title>
+<title>W2G diag 2</title>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head><body style="background:#111;color:#0f0;font-family:monospace;margin:8px">
 <pre id="log">starting...
@@ -8,37 +8,62 @@
 <script>
 const logEl = document.getElementById('log');
 function log(s){ logEl.textContent += s + '\n'; console.log(s); }
+const ICE = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
+];
 log('Peer defined: ' + (typeof Peer));
-log('online: ' + navigator.onLine);
-try {
-  const ws = new WebSocket('wss://0.peerjs.com/peerjs?key=peerjs&id=w2g-ws-probe&token=abc');
-  ws.onopen = () => { log('WS OPEN to 0.peerjs.com'); try { ws.close(); } catch(e){} };
-  ws.onerror = () => log('WS ERROR');
-  ws.onclose = (e) => log('WS CLOSE code=' + e.code);
-} catch(e){ log('WS throw: ' + e.message); }
 
+// Test 1: raw ICE gathering — what candidate types can this browser get?
+try {
+  const pc = new RTCPeerConnection({ iceServers: ICE });
+  pc.createDataChannel('t');
+  const seen = new Set();
+  pc.onicecandidate = (e) => {
+    if (e.candidate) {
+      const c = e.candidate.candidate;
+      const type = / typ (\w+)/.exec(c);
+      const t = type ? type[1] : '?';
+      if (!seen.has(t)) { seen.add(t); log('ICE candidate type: ' + t); }
+    } else {
+      log('ICE gathering done. types seen: ' + ([...seen].join(',') || 'NONE'));
+    }
+  };
+  pc.createOffer().then(o => pc.setLocalDescription(o)).catch(e => log('OFFER ERR: ' + e.message));
+  setTimeout(() => log('ICE gathering state after 8s: ' + pc.iceGatheringState + ' types: ' + ([...seen].join(',') || 'NONE')), 8000);
+} catch(e){ log('RTC ERR: ' + e.message); }
+
+// Test 2: full PeerJS host+guest with the app's real ICE servers
 const code = 'diag' + Math.floor(Math.random()*900+100);
 const hostId = 'w2g-room-' + code;
 log('hostId: ' + hostId);
-const host = new Peer(hostId, { debug: 0, config: { iceServers: [{urls:'stun:stun.l.google.com:19302'}] } });
+const host = new Peer(hostId, { debug: 0, config: { iceServers: ICE } });
 host.on('open', (id) => {
   log('HOST OPEN: ' + id);
-  const guest = new Peer(undefined, { debug: 0, config: { iceServers: [{urls:'stun:stun.l.google.com:19302'}] } });
+  const guest = new Peer(undefined, { debug: 0, config: { iceServers: ICE } });
   guest.on('open', (gid) => {
     log('GUEST OPEN: ' + gid);
     const conn = guest.connect(hostId, { reliable: true });
-    conn.on('open', () => { log('CONN OPEN'); conn.send('ping-from-guest'); });
+    const poll = setInterval(() => {
+      try {
+        const pc = conn.peerConnection;
+        if (pc) log('GUEST conn state: ice=' + pc.iceConnectionState + ' conn=' + pc.connectionState);
+      } catch(e){}
+    }, 3000);
+    conn.on('open', () => { clearInterval(poll); log('CONN OPEN'); conn.send('ping-from-guest'); });
     conn.on('error', (e) => log('CONN ERROR: ' + (e && e.type)));
   });
   guest.on('error', (e) => log('GUEST ERROR: ' + (e && e.type) + ' ' + (e && e.message)));
   host.on('connection', (c) => {
     log('HOST got connection from ' + c.peer);
     c.on('open', () => log('HOST CONN OPEN'));
-    c.on('data', (d) => { log('HOST GOT DATA: ' + d); log('RESULT: PASS - peerjs works'); });
+    c.on('data', (d) => { log('HOST GOT DATA: ' + d); log('RESULT: PASS - peerjs works with TURN'); });
     c.on('error', (e) => log('HOST CONN ERROR: ' + (e && e.type)));
   });
 });
 host.on('error', (e) => log('HOST ERROR: ' + (e && e.type) + ' ' + (e && e.message || '')));
-host.on('disconnected', () => log('HOST DISCONNECTED'));
 setTimeout(() => { log('RESULT: TIMEOUT 25s - did not connect'); }, 25000);
 </script></body></html>
