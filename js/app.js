@@ -109,6 +109,10 @@
     els.lightsRestoreBtn.classList.toggle('hidden', !off);
   }
 
+  // One private room only: the app no longer creates random rooms.
+  // Everyone uses this code, and the database rules only allow this room.
+  const PRIVATE_ROOM_CODE = 'MXT8SB';
+
   function generateRoomCode() {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     let code = '';
@@ -607,8 +611,13 @@
     const urlParams = new URLSearchParams(location.search);
     const paramRoom = urlParams.get('room');
     if (paramRoom) {
-      els.joinCodeInput.value = paramRoom.toUpperCase();
-      els.lobbyHint.textContent = `Ready to join room ${paramRoom.toUpperCase()} — enter a nickname and tap Join!`;
+      const pr = paramRoom.toUpperCase();
+      if (pr === PRIVATE_ROOM_CODE) {
+        els.joinCodeInput.value = pr;
+        els.lobbyHint.textContent = `Ready to join our private room — enter a nickname and tap Join!`;
+      } else {
+        els.lobbyHint.textContent = `That link is for a different room. This app has one private room — the code is ${PRIVATE_ROOM_CODE}.`;
+      }
     }
 
     els.avatarCycleBtn.addEventListener('click', () => {
@@ -618,13 +627,17 @@
     });
 
     els.createRoomBtn.addEventListener('click', () => {
-      enterRoom(generateRoomCode(), true);
+      enterRoom(PRIVATE_ROOM_CODE, true);
     });
 
     els.joinRoomBtn.addEventListener('click', () => {
       const code = parseRoomInput(els.joinCodeInput.value);
       if (!code || code.length < 3) {
         els.lobbyHint.textContent = 'Paste a valid room code or link.';
+        return;
+      }
+      if (code !== PRIVATE_ROOM_CODE) {
+        els.lobbyHint.textContent = `This app has one private room — the code is ${PRIVATE_ROOM_CODE}.`;
         return;
       }
       enterRoom(code, false);
