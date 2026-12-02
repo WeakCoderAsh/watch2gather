@@ -227,6 +227,35 @@
       }
 
       if (media.type === 'iframe') {
+        // Shared direct stream from the host (sent through the room when
+        // the host played it): play it straight away — no proxy needed on
+        // this device, so a partner on the plain website can watch too.
+        // The URL is signed and valid ~2h; the host re-shares a fresh one
+        // every time they tap Play.
+        if (media.streamUrl) {
+          this.mode = 'video';
+          this.els.nativeVideo.classList.remove('hidden');
+          this.els.nativeVideo.muted = false;
+          this.currentMedia = media;
+          this.els.nowPlayingLabel.textContent = media.title || 'Hentai City';
+          this.setBadge('HENTAI CITY');
+          // If this shared link turns out dead (e.g. expired), fall back
+          // to resolving a fresh one through the proxy / iframe below.
+          let fellBack = false;
+          const fallback = () => {
+            if (fellBack) return;
+            fellBack = true;
+            const m = media.embedUrl || media.url || '';
+            const hc = m.match(/hentaicity\.com\/embed\/([A-Za-z0-9]{11})/);
+            if (hc) {
+              media.streamUrl = '';
+              this.loadHentaiDirect(hc[1], startTime, autoPlay, media);
+            }
+          };
+          this.els.nativeVideo.addEventListener('error', fallback, { once: true });
+          this.playHlsOrDirect(media.streamUrl, startTime, autoPlay);
+          return true;
+        }
         // Hentai City: the site's own embed page depends on a JW Player
         // library that returns 403 on some networks, so the player sticks
         // on "Loading the player...". Skip that embed entirely when we
@@ -298,6 +327,10 @@
         if (!res.ok) return false;
         const data = await res.json();
         if (!data || !data.streamUrl) return false;
+        // Attach the resolved stream URL to the media object, so it rides
+        // along in the MEDIA_LOAD / STATE_SYNC packets — the partner then
+        // plays it directly without needing the proxy on their device.
+        if (media) media.streamUrl = data.streamUrl;
         this.mode = 'video';
         this.els.nativeVideo.classList.remove('hidden');
         this.els.nativeVideo.muted = false;
