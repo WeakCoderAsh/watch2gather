@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>W2G diag</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head><body style="background:#111;color:#0f0;font-family:monospace;margin:8px">
+<pre id="log">starting...
+</pre>
+<script>
+const logEl = document.getElementById('log');
+function log(s){ logEl.textContent += s + '\n'; console.log(s); }
+log('Peer defined: ' + (typeof Peer));
+log('online: ' + navigator.onLine);
+try {
+  const ws = new WebSocket('wss://0.peerjs.com/peerjs?key=peerjs&id=w2g-ws-probe&token=abc');
+  ws.onopen = () => { log('WS OPEN to 0.peerjs.com'); try { ws.close(); } catch(e){} };
+  ws.onerror = () => log('WS ERROR');
+  ws.onclose = (e) => log('WS CLOSE code=' + e.code);
+} catch(e){ log('WS throw: ' + e.message); }
+
+const code = 'diag' + Math.floor(Math.random()*900+100);
+const hostId = 'w2g-room-' + code;
+log('hostId: ' + hostId);
+const host = new Peer(hostId, { debug: 0, config: { iceServers: [{urls:'stun:stun.l.google.com:19302'}] } });
+host.on('open', (id) => {
+  log('HOST OPEN: ' + id);
+  const guest = new Peer(undefined, { debug: 0, config: { iceServers: [{urls:'stun:stun.l.google.com:19302'}] } });
+  guest.on('open', (gid) => {
+    log('GUEST OPEN: ' + gid);
+    const conn = guest.connect(hostId, { reliable: true });
+    conn.on('open', () => { log('CONN OPEN'); conn.send('ping-from-guest'); });
+    conn.on('error', (e) => log('CONN ERROR: ' + (e && e.type)));
+  });
+  guest.on('error', (e) => log('GUEST ERROR: ' + (e && e.type) + ' ' + (e && e.message)));
+  host.on('connection', (c) => {
+    log('HOST got connection from ' + c.peer);
+    c.on('open', () => log('HOST CONN OPEN'));
+    c.on('data', (d) => { log('HOST GOT DATA: ' + d); log('RESULT: PASS - peerjs works'); });
+    c.on('error', (e) => log('HOST CONN ERROR: ' + (e && e.type)));
+  });
+});
+host.on('error', (e) => log('HOST ERROR: ' + (e && e.type) + ' ' + (e && e.message || '')));
+host.on('disconnected', () => log('HOST DISCONNECTED'));
+setTimeout(() => { log('RESULT: TIMEOUT 25s - did not connect'); }, 25000);
+</script></body></html>
